@@ -98,6 +98,8 @@ The box has no route out, but the test gives it a fake one, through a dummy inte
 
 It takes about two minutes. It needs Docker to allow privileged containers, and the internet only beforehand, to build the bundle and the box. CI runs it on every pull request.
 
+It covers what the `test` tier ships: Postgres, the API and the fake inference server. The `laptop` and `gpu` tiers' model servers are not run with networking disabled yet. Their Compose files turn off vLLM's usage reporting and Hugging Face access, but no test checks that this works.
+
 ## Upgrading
 
 Run the `install.sh` kept by the installation, not the one in the new bundle. It verifies the new bundle with the installation's own key, so no check by hand is needed:
