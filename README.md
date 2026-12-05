@@ -134,7 +134,7 @@ Out of scope for the MVP: workflows and agents, OCR, SSO, fine-tuning, data dele
 
 ## Getting started
 
-Needs Python 3.9+ and Docker with Compose. `make airgap-test` prints "not implemented yet" until its ticket lands.
+Needs Python 3.9+ and Docker with Compose. `make airgap-test` also needs Docker to allow privileged containers.
 
 | Command            | Purpose                                                                         |
 | ------------------ | ------------------------------------------------------------------------------- |
@@ -144,7 +144,7 @@ Needs Python 3.9+ and Docker with Compose. `make airgap-test` prints "not implem
 | `make test`        | Run the API suite against a throwaway Compose stack and a fake inference server |
 | `make lint`        | Run linters and type checks                                                     |
 | `make bundle TIER=laptop` | Build the signed offline bundle for a tier: `laptop`, `gpu` or `test`     |
-| `make airgap-test` | Run the suite with networking disabled                                          |
+| `make airgap-test` | Install the `test` bundle with networking disabled, run the API suite, and fail on any outbound traffic |
 
 A laptop or Mac with small quantised models is enough for demos. Pilots on real documents expect a single customer-supplied GPU server. [docs/models.md](docs/models.md) lists the shipped models and their origin, how to configure each backend, and the hardware spec for each tier. [docs/bundle.md](docs/bundle.md) covers building, checking and installing the signed offline bundle. See [GLOSSARY.md](GLOSSARY.md) for the shared vocabulary and [docs/adr/](docs/adr/) for architecture decisions.
 

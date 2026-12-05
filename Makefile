@@ -48,9 +48,5 @@ bundle: ## Build the signed offline bundle in dist/; TIER=laptop|gpu|test
 	$(PY) bundle/build.py --tier $(TIER) --models-dir $(MODELS_DIR) \
 		--signing-key $(SIGNING_KEY) --out dist $(if $(PLATFORM),--platform $(PLATFORM))
 
-airgap-test: ## Verify the stack runs with networking disabled
-	@$(call todo,$@)
-
-define todo
-echo "make $(1): not implemented yet"; exit 1
-endef
+airgap-test: ## Install the test-tier bundle with networking disabled and run the API suite
+	PYTHON=$(PY) sh testing/airgap/airgap-test.sh

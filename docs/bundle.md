@@ -86,6 +86,18 @@ sh arkanine-0.1.0-laptop/install.sh --signers /path/to/allowed_signers
 
 `install.sh --verify-only` verifies without installing.
 
+## The air-gap test
+
+`make airgap-test` proves the [Air-gapped](../GLOSSARY.md) claim: "air-gap-capable, verified with networking disabled". It builds a `test` tier bundle signed with a throwaway key, then installs it with `install.sh` inside a box with networking disabled: a privileged Docker-in-Docker container started with `--network none`, whose Docker daemon has no images of its own. So the stack can only run from the images in the bundle. The [API suite](../tests/api) then runs inside the same box against the installed stack.
+
+The box has no route out, but the test gives it a fake one, through a dummy interface that leads nowhere. Its DNS server sits behind the same interface. Any attempt to reach outside, whether a DNS lookup, an image pull, a download, telemetry, a licence check or a crash report, sends a packet there, and `tcpdump` records it ([ADR 0003](adr/0003-zero-phone-home.md)). The test fails if:
+
+- any packet leaves while installing or starting the stack, or while the suite runs. The failure lists each packet, with the name looked up for DNS.
+- the API suite fails.
+- a deliberate lookup and connection, made from the stack's network after install, are not caught. This shows the detector works, so a pass means something.
+
+It takes about two minutes. It needs Docker to allow privileged containers, and the internet only beforehand, to build the bundle and the box. CI runs it on every pull request.
+
 ## Upgrading
 
 Run the `install.sh` kept by the installation, not the one in the new bundle. It verifies the new bundle with the installation's own key, so no check by hand is needed:
