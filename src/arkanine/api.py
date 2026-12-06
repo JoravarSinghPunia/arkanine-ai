@@ -6,9 +6,9 @@ from typing import Annotated, Optional
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Response, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
-from arkanine import inference
+from arkanine import evalset, inference
 from arkanine.answering import (
     NOT_FOUND_ANSWER,
     NOT_FOUND_ANYWHERE_ANSWER,
@@ -25,7 +25,15 @@ from arkanine.extraction import (
     check_document_text,
     extract_text,
 )
-from arkanine.models import DocumentStatus, Role, User
+from arkanine.models import (
+    Document,
+    DocumentStatus,
+    EvalCase,
+    EvalCaseOrigin,
+    EvalCaseStatus,
+    Role,
+    User,
+)
 from arkanine.passages import passage_spans
 from arkanine.repository import (
     AccessRepository,
@@ -33,12 +41,16 @@ from arkanine.repository import (
     DocumentRepository,
     DuplicateCollectionName,
     DuplicateUsername,
+    EvalCaseRepository,
+    PassageAlreadyProposed,
     PassageRepository,
     UserRepository,
 )
 
 CHECK_TIMEOUT_SECONDS = 2
 PASSAGES_PER_ANSWER = 8
+# Passages the model may decline, per case asked for, before a proposal request stops.
+PROPOSAL_ATTEMPTS_PER_CASE = 3
 
 
 class SignInRequest(BaseModel):
@@ -162,6 +174,89 @@ class AnswerResponse(BaseModel):
     answer: str
     answered: bool
     citations: list[CitationResponse]
+
+
+class ProposeCasesRequest(BaseModel):
+    """How many cases to propose from passages no case has been proposed from yet."""
+
+    count: int = Field(default=5, ge=1, le=50)
+
+
+class ExpectedSourceRequest(BaseModel):
+    """A span of a ready document in the case's Collection, as offsets into its content."""
+
+    document_id: int
+    start_offset: int = Field(ge=0)
+    end_offset: int
+
+
+class EditEvalCaseRequest(BaseModel):
+    """The parts of a case to change; parts left out stay as they are."""
+
+    question: Optional[str] = None
+    expected_answer: Optional[str] = None
+    expected_source: Optional[ExpectedSourceRequest] = None
+
+    @field_validator("question", "expected_answer")
+    @classmethod
+    def _not_blank(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and not value.strip():
+            raise ValueError("must not be blank")
+        return value.strip() if value is not None else None
+
+
+class ExpectedSourceResponse(BaseModel):
+    """The document span a case expects an answer to cite."""
+
+    document_id: int
+    document_title: str
+    text: str
+    start_offset: int
+    end_offset: int
+
+
+class EvalCaseResponse(BaseModel):
+    """A case for the Eval set; only `approved` cases are in it.
+
+    `edited` says a reviewer changed it after it was proposed.
+    """
+
+    id: int
+    collection_id: int
+    status: EvalCaseStatus
+    origin: EvalCaseOrigin
+    edited: bool
+    question: str
+    expected_answer: str
+    expected_source: ExpectedSourceResponse
+
+
+class CollectionCasesResponse(BaseModel):
+    collection_id: int
+    collection_name: str
+    cases: int
+
+
+class DocumentCasesResponse(BaseModel):
+    collection_id: int
+    document_id: int
+    document_title: str
+    cases: int
+
+
+class EvalSetResponse(BaseModel):
+    """The Eval set's size and composition over the Collections the user reviews.
+
+    Everything counts approved cases, except `awaiting_review`, which counts proposed ones.
+    `edited` counts cases a reviewer changed after they were proposed.
+    """
+
+    size: int
+    awaiting_review: int
+    edited: int
+    by_origin: dict[EvalCaseOrigin, int]
+    by_collection: list[CollectionCasesResponse]
+    by_document: list[DocumentCasesResponse]
 
 
 def _check_database() -> str:
@@ -345,6 +440,107 @@ def create_app() -> FastAPI:
         _require_role(user, collection_id, "reader")
         return _answer([collection_id], req.question, NOT_FOUND_ANSWER)
 
+    @app.post("/collections/{collection_id}/eval-cases/proposals", status_code=201)
+    def propose_eval_cases(
+        collection_id: int, req: ProposeCasesRequest, user: CurrentUser
+    ) -> list[EvalCaseResponse]:
+        """Have the local model propose cases from passages not yet proposed from.
+
+        The passage each case is proposed from becomes its expected source. Passages are
+        taken from each document in turn, so the cases span the Collection. If the model
+        fails partway, the cases already proposed are kept and listed as `proposed`.
+        """
+        _require_role(user, collection_id, "editor")
+        used = EvalCaseRepository.proposed_passages(collection_id)
+        sources = [
+            source
+            for source in _passages_in_turn(DocumentRepository.ready_in_collection(collection_id))
+            if (source[0].id, source[1], source[2]) not in used
+        ]
+        proposed: list[EvalCaseResponse] = []
+        for document, start, end in sources[: req.count * PROPOSAL_ATTEMPTS_PER_CASE]:
+            if len(proposed) == req.count:
+                break
+            with _inference_errors("inference"):
+                reply = inference.complete(evalset.build_messages(document.content[start:end]))
+            case = evalset.parse_reply(reply)
+            if not case:
+                continue
+            try:
+                created = EvalCaseRepository.create(
+                    collection_id,
+                    "generated",
+                    case.question,
+                    case.expected_answer,
+                    (document.id, start, end),
+                )
+            except PassageAlreadyProposed:
+                # A concurrent request proposed from this passage first.
+                continue
+            proposed.append(_eval_case_response(created))
+        return proposed
+
+    @app.get("/collections/{collection_id}/eval-cases")
+    def list_eval_cases(
+        collection_id: int, user: CurrentUser, status: Optional[EvalCaseStatus] = None
+    ) -> list[EvalCaseResponse]:
+        """List a Collection's cases, oldest first, optionally only those with one status."""
+        _require_role(user, collection_id, "editor")
+        cases = EvalCaseRepository.in_collection(collection_id, status)
+        return [_eval_case_response(case) for case in cases]
+
+    @app.patch("/collections/{collection_id}/eval-cases/{case_id}")
+    def edit_eval_case(
+        collection_id: int, case_id: int, req: EditEvalCaseRequest, user: CurrentUser
+    ) -> EvalCaseResponse:
+        """Change a case's question, expected answer or expected source. Its status stays."""
+        _require_role(user, collection_id, "editor")
+        source = req.expected_source
+        if source:
+            _require_source_span(collection_id, source)
+        case = EvalCaseRepository.edit(
+            collection_id,
+            case_id,
+            req.question,
+            req.expected_answer,
+            (source.document_id, source.start_offset, source.end_offset) if source else None,
+        )
+        if not case:
+            raise HTTPException(status_code=404, detail="Eval case not found")
+        return _eval_case_response(case)
+
+    @app.post("/collections/{collection_id}/eval-cases/{case_id}/approve")
+    def approve_eval_case(collection_id: int, case_id: int, user: CurrentUser) -> EvalCaseResponse:
+        """Put a case in the Eval set."""
+        return _set_eval_case_status(user, collection_id, case_id, "approved")
+
+    @app.post("/collections/{collection_id}/eval-cases/{case_id}/reject")
+    def reject_eval_case(collection_id: int, case_id: int, user: CurrentUser) -> EvalCaseResponse:
+        """Keep a case out of the Eval set. Its passage is not proposed again."""
+        return _set_eval_case_status(user, collection_id, case_id, "rejected")
+
+    @app.get("/eval-set")
+    def eval_set(user: CurrentUser) -> EvalSetResponse:
+        """Show how big the Eval set is and where its cases come from."""
+        collection_ids = [c.id for c in AccessRepository.reviewable_collections(user)]
+        composition = EvalCaseRepository.composition(collection_ids)
+        return EvalSetResponse(
+            size=composition.size,
+            awaiting_review=composition.awaiting_review,
+            edited=composition.edited,
+            by_origin=composition.by_origin,
+            by_collection=[
+                CollectionCasesResponse(collection_id=cid, collection_name=name, cases=cases)
+                for cid, name, cases in composition.by_collection
+            ],
+            by_document=[
+                DocumentCasesResponse(
+                    collection_id=cid, document_id=did, document_title=title, cases=cases
+                )
+                for cid, did, title, cases in composition.by_document
+            ],
+        )
+
     @app.post("/answer")
     def answer_across_collections(
         req: AnswerAcrossCollectionsRequest, user: CurrentUser
@@ -406,6 +602,57 @@ def _ingest(collection_id: int, title: str, content: str) -> DocumentResponse:
         model = inference.embedding_model()
     doc = DocumentRepository.create(collection_id, title, content, model, _embedded_spans(content))
     return DocumentResponse(id=doc.id, collection_id=doc.collection_id, title=doc.title)
+
+
+def _require_source_span(collection_id: int, source: ExpectedSourceRequest) -> None:
+    document = DocumentRepository.get(collection_id, source.document_id)
+    if not document:
+        raise HTTPException(status_code=422, detail="Expected source document not found")
+    span = document.content[source.start_offset : source.end_offset]
+    if source.end_offset > len(document.content) or not span.strip():
+        raise HTTPException(
+            status_code=422, detail="Expected source must be a non-blank span of the document"
+        )
+
+
+def _set_eval_case_status(
+    user: User, collection_id: int, case_id: int, status: EvalCaseStatus
+) -> EvalCaseResponse:
+    _require_role(user, collection_id, "editor")
+    case = EvalCaseRepository.set_status(collection_id, case_id, status)
+    if not case:
+        raise HTTPException(status_code=404, detail="Eval case not found")
+    return _eval_case_response(case)
+
+
+def _passages_in_turn(documents: list[Document]) -> list[tuple[Document, int, int]]:
+    """Every passage, taking the first of each document, then the second, and so on."""
+    spans = [passage_spans(document.content) for document in documents]
+    return [
+        (document, *document_spans[index])
+        for index in range(max(map(len, spans), default=0))
+        for document, document_spans in zip(documents, spans)
+        if index < len(document_spans)
+    ]
+
+
+def _eval_case_response(case: EvalCase) -> EvalCaseResponse:
+    return EvalCaseResponse(
+        id=case.id,
+        collection_id=case.collection_id,
+        status=case.status,
+        origin=case.origin,
+        edited=case.edited,
+        question=case.question,
+        expected_answer=case.expected_answer,
+        expected_source=ExpectedSourceResponse(
+            document_id=case.document_id,
+            document_title=case.document_title,
+            text=case.source_text,
+            start_offset=case.start_offset,
+            end_offset=case.end_offset,
+        ),
+    )
 
 
 def _answer(collection_ids: list[int], question: str, not_found_answer: str) -> AnswerResponse:

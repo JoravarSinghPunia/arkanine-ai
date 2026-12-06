@@ -86,4 +86,33 @@ def create_schema() -> None:
                 )
                 """
             )
+            # The expected source is a span of a document in the case's Collection. The
+            # passage a case was proposed from never changes, so it is proposed only once.
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS eval_cases (
+                    id SERIAL PRIMARY KEY,
+                    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                    document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    start_offset INTEGER NOT NULL,
+                    end_offset INTEGER NOT NULL,
+                    question TEXT NOT NULL,
+                    expected_answer TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'proposed'
+                        CHECK (status IN ('proposed', 'approved', 'rejected')),
+                    origin TEXT NOT NULL CHECK (origin IN ('generated')),
+                    edited BOOLEAN NOT NULL DEFAULT FALSE,
+                    proposed_from_document_id INTEGER NOT NULL
+                        REFERENCES documents(id) ON DELETE CASCADE,
+                    proposed_from_start_offset INTEGER NOT NULL,
+                    proposed_from_end_offset INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (
+                        proposed_from_document_id,
+                        proposed_from_start_offset,
+                        proposed_from_end_offset
+                    )
+                )
+                """
+            )
             conn.commit()

@@ -35,7 +35,7 @@ class CitedAnswer:
         return bool(self.citations)
 
 
-def _neutralise(untrusted: str) -> str:
+def neutralise(untrusted: str) -> str:
     """Stop untrusted text from forging a passage marker or the passages block."""
     untrusted = _MARKER.sub(r"(P\1)", untrusted)
     return untrusted.replace("<", "‹").replace(">", "›")
@@ -43,7 +43,7 @@ def _neutralise(untrusted: str) -> str:
 
 def build_messages(passages: list[Passage], question: str) -> list[dict[str, str]]:
     blocks = "\n\n".join(
-        f"[P{number}] (from {_neutralise(passage.document.title)!r})\n{_neutralise(passage.text)}"
+        f"[P{number}] (from {neutralise(passage.document.title)!r})\n{neutralise(passage.text)}"
         for number, passage in enumerate(passages, start=1)
     )
     return [
