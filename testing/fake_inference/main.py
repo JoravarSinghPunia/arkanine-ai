@@ -2,6 +2,8 @@
 
 It behaves like a well-behaved model: it answers from the passage that shares the most
 words with the question, cites it as [Pn], and replies NOT_FOUND when nothing matches.
+Asked to propose an Eval set case from a single passage, it asks about the passage's first
+content words and gives the passage as the answer, or replies NONE if it has none.
 Its embeddings are hashed bags of words, with a few synonyms folded together so tests can
 tell retrieval by meaning apart from retrieval by shared words.
 The last request to each endpoint is kept so tests can inspect exactly what was sent.
@@ -52,6 +54,15 @@ def _answer(user_message: str) -> str:
     return f"{best_text} [P{best_number}]"
 
 
+def _propose_case(user_message: str) -> str:
+    """Ask about the passage's first few content words, and answer with the passage."""
+    passage = user_message.split("<passage>\n", 1)[1].rsplit("\n</passage>", 1)[0].strip()
+    topic = [w for w in re.findall(r"[a-z0-9]+", passage.lower()) if w not in _STOPWORDS][:3]
+    if not topic:
+        return "NONE"
+    return f"Question: What does the document say about {' '.join(topic)}?\nAnswer: {passage}"
+
+
 def _embedding(text: str) -> list[float]:
     # The constant first component keeps every vector non-zero, as real models' are.
     vector = [0.0] * EMBEDDING_DIMENSIONS
@@ -83,6 +94,10 @@ async def chat_completions(request: Request) -> dict[str, object]:
     user_message = next(
         (m.get("content", "") for m in body.get("messages", []) if m.get("role") == "user"), ""
     )
+    if user_message.startswith("<passage>\n"):
+        content = _propose_case(user_message)
+    else:
+        content = _answer(user_message)
     return {
         "id": "chatcmpl-fake",
         "object": "chat.completion",
@@ -91,7 +106,7 @@ async def chat_completions(request: Request) -> dict[str, object]:
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": _answer(user_message)},
+                "message": {"role": "assistant", "content": content},
                 "finish_reason": "stop",
             }
         ],

@@ -33,7 +33,7 @@ A named set of documents ingested into a Private AI system, and the unit to whic
 _Avoid_: Library, corpus, index, folder
 
 **Role**:
-What a user may do in one Collection: a reader can ask questions and open documents; an editor can also add documents. Administrators can do everything in every Collection.
+What a user may do in one Collection: a reader can ask questions and open documents; an editor can also add documents and review the Collection's Eval set cases. Administrators can do everything in every Collection.
 _Avoid_: Permission, ACL, scope
 
 **Eval set**:

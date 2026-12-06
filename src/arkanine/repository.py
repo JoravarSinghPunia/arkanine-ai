@@ -1,7 +1,7 @@
 """Repository layer for database operations."""
 
 import os
-from typing import Any, Optional, cast
+from typing import Any, Optional, cast, get_args
 
 import psycopg
 
@@ -12,7 +12,17 @@ from arkanine.accounts import (
     new_token,
     verify_password,
 )
-from arkanine.models import Collection, Document, DocumentSummary, Role, User
+from arkanine.models import (
+    Collection,
+    Document,
+    DocumentSummary,
+    EvalCase,
+    EvalCaseOrigin,
+    EvalCaseStatus,
+    EvalSetComposition,
+    Role,
+    User,
+)
 from arkanine.passages import Passage
 
 # A passage's (start offset, end offset, embedding).
@@ -122,6 +132,18 @@ class DocumentRepository:
             (collection_id,),
         )
         return [_document_summary(row) for row in rows]
+
+    @staticmethod
+    def ready_in_collection(collection_id: int) -> list[Document]:
+        """The searchable documents in a collection, oldest first."""
+        rows = _execute_query(
+            (
+                "SELECT id, collection_id, title, content FROM documents "
+                "WHERE collection_id = %s AND status = 'ready' ORDER BY id"
+            ),
+            (collection_id,),
+        )
+        return [_document(row) for row in rows]
 
     @staticmethod
     def get(collection_id: int, document_id: int) -> Optional[Document]:
@@ -325,6 +347,21 @@ class AccessRepository:
         return cast(Role, row[0]) if row else None
 
     @staticmethod
+    def curated_collections(user: User) -> list[Collection]:
+        """The Collections whose Eval set cases the user may curate: those they edit."""
+        if user.is_admin:
+            return CollectionRepository.list_all()
+        rows = _execute_query(
+            (
+                "SELECT c.id, c.name FROM collections c "
+                "JOIN collection_grants g ON g.collection_id = c.id "
+                "WHERE g.user_id = %s AND g.role = 'editor' ORDER BY c.id"
+            ),
+            (user.id,),
+        )
+        return [_collection(row) for row in rows]
+
+    @staticmethod
     def accessible_collections(user: User) -> list[Collection]:
         if user.is_admin:
             return CollectionRepository.list_all()
@@ -337,3 +374,172 @@ class AccessRepository:
             (user.id,),
         )
         return [_collection(row) for row in rows]
+
+
+_EVAL_CASE_COLUMNS = (
+    "e.id, e.collection_id, e.status, e.origin, e.edited, e.question, e.expected_answer, "
+    "d.id, d.title, substr(d.content, e.start_offset + 1, e.end_offset - e.start_offset), "
+    "e.start_offset, e.end_offset"
+)
+_EVAL_CASE_FROM = "FROM eval_cases e JOIN documents d ON d.id = e.document_id"
+
+
+def _eval_case(row: tuple[Any, ...]) -> EvalCase:
+    return EvalCase(*row)
+
+
+class EvalCaseRepository:
+    """Eval set cases, proposed, approved or rejected, per Collection."""
+
+    @staticmethod
+    def sources(collection_id: int) -> set[tuple[int, int, int]]:
+        """The (document id, start, end) of every case's expected source in a Collection."""
+        rows = _execute_query(
+            "SELECT document_id, start_offset, end_offset FROM eval_cases WHERE collection_id = %s",
+            (collection_id,),
+        )
+        return {(row[0], row[1], row[2]) for row in rows}
+
+    @staticmethod
+    def create(
+        collection_id: int,
+        origin: EvalCaseOrigin,
+        question: str,
+        expected_answer: str,
+        source: tuple[int, int, int],
+    ) -> EvalCase:
+        """Store a proposed case awaiting review."""
+        document_id, start_offset, end_offset = source
+        row = _execute_query(
+            (
+                f"WITH e AS (INSERT INTO eval_cases (collection_id, document_id, start_offset, "
+                "end_offset, question, expected_answer, origin) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *) "
+                f"SELECT {_EVAL_CASE_COLUMNS} FROM e JOIN documents d ON d.id = e.document_id"
+            ),
+            (
+                collection_id,
+                document_id,
+                start_offset,
+                end_offset,
+                question,
+                expected_answer,
+                origin,
+            ),
+            fetch_one=True,
+        )
+        return _eval_case(row)
+
+    @staticmethod
+    def in_collection(collection_id: int, status: Optional[EvalCaseStatus]) -> list[EvalCase]:
+        """A Collection's cases, optionally only those with one status, oldest first."""
+        rows = _execute_query(
+            (
+                f"SELECT {_EVAL_CASE_COLUMNS} {_EVAL_CASE_FROM} "
+                "WHERE e.collection_id = %s AND (%s::text IS NULL OR e.status = %s) "
+                "ORDER BY e.id"
+            ),
+            (collection_id, status, status),
+        )
+        return [_eval_case(row) for row in rows]
+
+    @staticmethod
+    def set_status(collection_id: int, case_id: int, status: EvalCaseStatus) -> Optional[EvalCase]:
+        """Approve or reject a case, only if it belongs to the Collection."""
+        row = _execute_query(
+            (
+                "WITH e AS (UPDATE eval_cases SET status = %s "
+                "WHERE collection_id = %s AND id = %s RETURNING *) "
+                f"SELECT {_EVAL_CASE_COLUMNS} FROM e JOIN documents d ON d.id = e.document_id"
+            ),
+            (status, collection_id, case_id),
+            fetch_one=True,
+        )
+        return _eval_case(row) if row else None
+
+    @staticmethod
+    def edit(
+        collection_id: int,
+        case_id: int,
+        question: Optional[str],
+        expected_answer: Optional[str],
+        source: Optional[tuple[int, int, int]],
+    ) -> Optional[EvalCase]:
+        """Change the given parts of a case, marking it edited, if it is in the Collection."""
+        document_id, start_offset, end_offset = source or (None, None, None)
+        row = _execute_query(
+            (
+                "WITH e AS (UPDATE eval_cases SET edited = TRUE, "
+                "question = COALESCE(%s, question), "
+                "expected_answer = COALESCE(%s, expected_answer), "
+                "document_id = COALESCE(%s, document_id), "
+                "start_offset = COALESCE(%s, start_offset), "
+                "end_offset = COALESCE(%s, end_offset) "
+                "WHERE collection_id = %s AND id = %s RETURNING *) "
+                f"SELECT {_EVAL_CASE_COLUMNS} FROM e JOIN documents d ON d.id = e.document_id"
+            ),
+            (
+                question,
+                expected_answer,
+                document_id,
+                start_offset,
+                end_offset,
+                collection_id,
+                case_id,
+            ),
+            fetch_one=True,
+        )
+        return _eval_case(row) if row else None
+
+    @staticmethod
+    def composition(collection_ids: list[int]) -> EvalSetComposition:
+        """Count the approved cases in the Collections, and the cases awaiting review."""
+        with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    (
+                        "SELECT count(*) FILTER (WHERE status = 'approved'), "
+                        "count(*) FILTER (WHERE status = 'proposed'), "
+                        "count(*) FILTER (WHERE status = 'approved' AND edited) "
+                        "FROM eval_cases WHERE collection_id = ANY(%s)"
+                    ),
+                    (collection_ids,),
+                )
+                size, awaiting_review, edited = cur.fetchone() or (0, 0, 0)
+                cur.execute(
+                    (
+                        "SELECT origin, count(*) FROM eval_cases "
+                        "WHERE collection_id = ANY(%s) AND status = 'approved' GROUP BY origin"
+                    ),
+                    (collection_ids,),
+                )
+                by_origin = dict.fromkeys(get_args(EvalCaseOrigin), 0)
+                by_origin.update(cast(list[tuple[EvalCaseOrigin, int]], cur.fetchall()))
+                cur.execute(
+                    (
+                        "SELECT c.id, c.name, count(*) FROM eval_cases e "
+                        "JOIN collections c ON c.id = e.collection_id "
+                        "WHERE e.collection_id = ANY(%s) AND e.status = 'approved' "
+                        "GROUP BY c.id ORDER BY c.id"
+                    ),
+                    (collection_ids,),
+                )
+                by_collection = cur.fetchall()
+                cur.execute(
+                    (
+                        "SELECT d.collection_id, d.id, d.title, count(*) FROM eval_cases e "
+                        "JOIN documents d ON d.id = e.document_id "
+                        "WHERE e.collection_id = ANY(%s) AND e.status = 'approved' "
+                        "GROUP BY d.id ORDER BY d.collection_id, d.id"
+                    ),
+                    (collection_ids,),
+                )
+                by_document = cur.fetchall()
+        return EvalSetComposition(
+            size=size,
+            awaiting_review=awaiting_review,
+            edited=edited,
+            by_origin=by_origin,
+            by_collection=by_collection,
+            by_document=by_document,
+        )

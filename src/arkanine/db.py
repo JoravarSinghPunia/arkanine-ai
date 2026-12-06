@@ -86,4 +86,23 @@ def create_schema() -> None:
                 )
                 """
             )
+            # The expected source is a span of a document in the case's Collection.
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS eval_cases (
+                    id SERIAL PRIMARY KEY,
+                    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                    document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                    start_offset INTEGER NOT NULL,
+                    end_offset INTEGER NOT NULL,
+                    question TEXT NOT NULL,
+                    expected_answer TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'proposed'
+                        CHECK (status IN ('proposed', 'approved', 'rejected')),
+                    origin TEXT NOT NULL CHECK (origin IN ('generated')),
+                    edited BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
             conn.commit()
