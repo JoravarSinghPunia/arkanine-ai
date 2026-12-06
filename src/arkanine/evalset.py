@@ -1,6 +1,6 @@
 """Ask the local model to propose Eval set cases from document passages.
 
-Each candidate case is proposed from a single passage, which becomes its expected source,
+Each case is proposed from a single passage, which becomes its expected source,
 so the model never has to locate the source itself. The passage is untrusted content and
 appears only inside the <passage> block, neutralised as it is for answering.
 """
@@ -24,7 +24,7 @@ SYSTEM_PROMPT = (
     f"If the passage holds nothing worth asking about, reply with exactly {NONE}."
 )
 
-_REPLY = re.compile(r"^\s*Question:\s*(.+?)\s*^\s*Answer:\s*(.+?)\s*$", re.M | re.S | re.I)
+_REPLY = re.compile(r"^\s*Question:\s*(.+?)\s*^\s*Answer:\s*(.+?)\s*\Z", re.M | re.S | re.I)
 
 
 @dataclass(frozen=True)

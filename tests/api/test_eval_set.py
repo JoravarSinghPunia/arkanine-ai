@@ -6,12 +6,12 @@ import httpx
 import pytest
 
 
-def test_proposes_candidate_cases_from_the_documents(
+def test_proposes_cases_from_the_documents(
     api: httpx.Client, collection_id: int, ingest: Callable[[str, str], int]
 ) -> None:
     document_id = ingest("Nature facts", "The sky is blue.\n\nGrass is green.")
 
-    response = api.post(f"/collections/{collection_id}/eval-cases/candidates", json={})
+    response = api.post(f"/collections/{collection_id}/eval-cases/proposals", json={})
 
     assert response.status_code == 201
     assert [
@@ -55,6 +55,33 @@ def test_skips_passages_the_model_finds_nothing_to_ask_about(
     assert [case["expected_source"]["text"] for case in cases] == ["The sky is blue."]
 
 
+def test_keeps_an_expected_answer_that_runs_over_several_lines(
+    api: httpx.Client, collection_id: int, ingest: Callable[[str, str], int]
+) -> None:
+    ingest("Roads", "Roads are long\nand grey.")
+
+    [case] = _propose(api, collection_id)
+
+    assert case["expected_answer"] == "Roads are long\nand grey."
+
+
+def test_does_not_propose_a_passage_again_after_its_case_is_moved_to_another_source(
+    api: httpx.Client, collection_id: int, ingest: Callable[[str, str], int]
+) -> None:
+    document_id = ingest("Nature", "The sky is blue.\n\nGrass is green.")
+    [case] = _propose(api, collection_id, count=1)
+    api.patch(
+        f"/collections/{collection_id}/eval-cases/{case['id']}",
+        json={
+            "expected_source": {"document_id": document_id, "start_offset": 18, "end_offset": 33}
+        },
+    ).raise_for_status()
+
+    assert [c["expected_source"]["text"] for c in _propose(api, collection_id)] == [
+        "Grass is green."
+    ]
+
+
 def test_proposes_from_each_document_in_turn_and_never_reuses_a_passage(
     api: httpx.Client, collection_id: int, ingest: Callable[[str, str], int]
 ) -> None:
@@ -62,11 +89,7 @@ def test_proposes_from_each_document_in_turn_and_never_reuses_a_passage(
     ingest("Ground", "Grass is green. Soil is brown.")
 
     def propose() -> list[str]:
-        response = api.post(
-            f"/collections/{collection_id}/eval-cases/candidates", json={"count": 2}
-        )
-        assert response.status_code == 201
-        return [case["expected_source"]["text"] for case in response.json()]
+        return [case["expected_source"]["text"] for case in _propose(api, collection_id, 2)]
 
     assert propose() == ["The sky is blue.", "Grass is green."]
     assert propose() == ["Clouds are white.", "Soil is brown."]
@@ -74,9 +97,7 @@ def test_proposes_from_each_document_in_turn_and_never_reuses_a_passage(
 
 
 def _propose(api: httpx.Client, collection_id: int, count: int = 5) -> list[dict[str, Any]]:
-    response = api.post(
-        f"/collections/{collection_id}/eval-cases/candidates", json={"count": count}
-    )
+    response = api.post(f"/collections/{collection_id}/eval-cases/proposals", json={"count": count})
     response.raise_for_status()
     cases: list[dict[str, Any]] = response.json()
     return cases
@@ -215,7 +236,7 @@ def test_refuses_an_expected_source_from_another_collection(
 
 
 @pytest.mark.parametrize(("role", "status_code"), [(None, 404), ("reader", 403), ("editor", 200)])
-def test_only_editors_curate_a_collections_cases(
+def test_only_editors_review_a_collections_cases(
     api: httpx.Client,
     user: httpx.Client,
     user_id: int,
@@ -233,7 +254,7 @@ def test_only_editors_curate_a_collections_cases(
     path = f"/collections/{collection_id}/eval-cases"
 
     responses = [
-        user.post(f"{path}/candidates", json={}),
+        user.post(f"{path}/proposals", json={}),
         user.get(path),
         user.patch(f"{path}/{case['id']}", json={"question": "Is the sky blue?"}),
         user.post(f"{path}/{case['id']}/approve"),
@@ -261,7 +282,7 @@ def test_a_case_is_not_reachable_through_another_collection(
     assert _questions(api, collection_id, "proposed") == [case["question"]]
 
 
-def test_reports_the_size_and_composition_of_the_eval_set_the_user_curates(
+def test_reports_the_size_and_composition_of_the_eval_set_the_user_reviews(
     api: httpx.Client, user: httpx.Client, user_id: int
 ) -> None:
     def collection(name: str, role: str, documents: dict[str, str]) -> tuple[int, list[int]]:

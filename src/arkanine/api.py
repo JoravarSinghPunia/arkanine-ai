@@ -42,14 +42,15 @@ from arkanine.repository import (
     DuplicateCollectionName,
     DuplicateUsername,
     EvalCaseRepository,
+    PassageAlreadyProposed,
     PassageRepository,
     UserRepository,
 )
 
 CHECK_TIMEOUT_SECONDS = 2
 PASSAGES_PER_ANSWER = 8
-# Passages the model may decline before a request for candidates stops trying.
-CANDIDATE_ATTEMPTS_PER_CASE = 3
+# Passages the model may decline, per case asked for, before a proposal request stops.
+PROPOSAL_ATTEMPTS_PER_CASE = 3
 
 
 class SignInRequest(BaseModel):
@@ -175,8 +176,8 @@ class AnswerResponse(BaseModel):
     citations: list[CitationResponse]
 
 
-class ProposeCandidatesRequest(BaseModel):
-    """How many candidate cases to propose from passages no case uses yet."""
+class ProposeCasesRequest(BaseModel):
+    """How many cases to propose from passages no case has been proposed from yet."""
 
     count: int = Field(default=5, ge=1, le=50)
 
@@ -244,7 +245,7 @@ class DocumentCasesResponse(BaseModel):
 
 
 class EvalSetResponse(BaseModel):
-    """The Eval set's size and composition over the Collections the user curates.
+    """The Eval set's size and composition over the Collections the user reviews.
 
     Everything counts approved cases, except `awaiting_review`, which counts proposed ones.
     `edited` counts cases a reviewer changed after they were proposed.
@@ -439,30 +440,33 @@ def create_app() -> FastAPI:
         _require_role(user, collection_id, "reader")
         return _answer([collection_id], req.question, NOT_FOUND_ANSWER)
 
-    @app.post("/collections/{collection_id}/eval-cases/candidates", status_code=201)
-    def propose_candidates(
-        collection_id: int, req: ProposeCandidatesRequest, user: CurrentUser
+    @app.post("/collections/{collection_id}/eval-cases/proposals", status_code=201)
+    def propose_eval_cases(
+        collection_id: int, req: ProposeCasesRequest, user: CurrentUser
     ) -> list[EvalCaseResponse]:
-        """Have the local model propose cases from passages that no case uses yet.
+        """Have the local model propose cases from passages not yet proposed from.
 
         The passage each case is proposed from becomes its expected source. Passages are
-        taken from each document in turn, so the candidates span the Collection.
+        taken from each document in turn, so the cases span the Collection. If the model
+        fails partway, the cases already proposed are kept and listed as `proposed`.
         """
         _require_role(user, collection_id, "editor")
-        used = EvalCaseRepository.sources(collection_id)
+        used = EvalCaseRepository.proposed_passages(collection_id)
         sources = [
             source
             for source in _passages_in_turn(DocumentRepository.ready_in_collection(collection_id))
             if (source[0].id, source[1], source[2]) not in used
         ]
         proposed: list[EvalCaseResponse] = []
-        for document, start, end in sources[: req.count * CANDIDATE_ATTEMPTS_PER_CASE]:
+        for document, start, end in sources[: req.count * PROPOSAL_ATTEMPTS_PER_CASE]:
             if len(proposed) == req.count:
                 break
             with _inference_errors("inference"):
                 reply = inference.complete(evalset.build_messages(document.content[start:end]))
             case = evalset.parse_reply(reply)
-            if case:
+            if not case:
+                continue
+            try:
                 created = EvalCaseRepository.create(
                     collection_id,
                     "generated",
@@ -470,7 +474,10 @@ def create_app() -> FastAPI:
                     case.expected_answer,
                     (document.id, start, end),
                 )
-                proposed.append(_eval_case_response(created))
+            except PassageAlreadyProposed:
+                # A concurrent request proposed from this passage first.
+                continue
+            proposed.append(_eval_case_response(created))
         return proposed
 
     @app.get("/collections/{collection_id}/eval-cases")
@@ -515,7 +522,7 @@ def create_app() -> FastAPI:
     @app.get("/eval-set")
     def eval_set(user: CurrentUser) -> EvalSetResponse:
         """Show how big the Eval set is and where its cases come from."""
-        collection_ids = [c.id for c in AccessRepository.curated_collections(user)]
+        collection_ids = [c.id for c in AccessRepository.reviewable_collections(user)]
         composition = EvalCaseRepository.composition(collection_ids)
         return EvalSetResponse(
             size=composition.size,

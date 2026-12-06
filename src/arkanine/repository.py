@@ -347,8 +347,8 @@ class AccessRepository:
         return cast(Role, row[0]) if row else None
 
     @staticmethod
-    def curated_collections(user: User) -> list[Collection]:
-        """The Collections whose Eval set cases the user may curate: those they edit."""
+    def reviewable_collections(user: User) -> list[Collection]:
+        """The Collections whose Eval set cases the user may review: those they edit."""
         if user.is_admin:
             return CollectionRepository.list_all()
         rows = _execute_query(
@@ -381,7 +381,17 @@ _EVAL_CASE_COLUMNS = (
     "d.id, d.title, substr(d.content, e.start_offset + 1, e.end_offset - e.start_offset), "
     "e.start_offset, e.end_offset"
 )
-_EVAL_CASE_FROM = "FROM eval_cases e JOIN documents d ON d.id = e.document_id"
+_DOCUMENT_JOIN = "JOIN documents d ON d.id = e.document_id"
+_EVAL_CASE_FROM = f"FROM eval_cases e {_DOCUMENT_JOIN}"
+
+
+def _eval_case_after(change: str) -> str:
+    """Run a change to eval_cases that returns its rows as `e`, then select them as cases."""
+    return f"WITH e AS ({change} RETURNING *) SELECT {_EVAL_CASE_COLUMNS} FROM e {_DOCUMENT_JOIN}"
+
+
+class PassageAlreadyProposed(Exception):
+    """A case has already been proposed from this passage."""
 
 
 def _eval_case(row: tuple[Any, ...]) -> EvalCase:
@@ -392,10 +402,13 @@ class EvalCaseRepository:
     """Eval set cases, proposed, approved or rejected, per Collection."""
 
     @staticmethod
-    def sources(collection_id: int) -> set[tuple[int, int, int]]:
-        """The (document id, start, end) of every case's expected source in a Collection."""
+    def proposed_passages(collection_id: int) -> set[tuple[int, int, int]]:
+        """The (document id, start, end) of every passage a case in the Collection came from."""
         rows = _execute_query(
-            "SELECT document_id, start_offset, end_offset FROM eval_cases WHERE collection_id = %s",
+            (
+                "SELECT proposed_from_document_id, proposed_from_start_offset, "
+                "proposed_from_end_offset FROM eval_cases WHERE collection_id = %s"
+            ),
             (collection_id,),
         )
         return {(row[0], row[1], row[2]) for row in rows}
@@ -408,26 +421,20 @@ class EvalCaseRepository:
         expected_answer: str,
         source: tuple[int, int, int],
     ) -> EvalCase:
-        """Store a proposed case awaiting review."""
-        document_id, start_offset, end_offset = source
-        row = _execute_query(
-            (
-                f"WITH e AS (INSERT INTO eval_cases (collection_id, document_id, start_offset, "
-                "end_offset, question, expected_answer, origin) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *) "
-                f"SELECT {_EVAL_CASE_COLUMNS} FROM e JOIN documents d ON d.id = e.document_id"
-            ),
-            (
-                collection_id,
-                document_id,
-                start_offset,
-                end_offset,
-                question,
-                expected_answer,
-                origin,
-            ),
-            fetch_one=True,
-        )
+        """Store a case awaiting review, proposed from the passage that is its source."""
+        try:
+            row = _execute_query(
+                _eval_case_after(
+                    "INSERT INTO eval_cases (collection_id, document_id, start_offset, "
+                    "end_offset, proposed_from_document_id, proposed_from_start_offset, "
+                    "proposed_from_end_offset, question, expected_answer, origin) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                ),
+                (collection_id, *source, *source, question, expected_answer, origin),
+                fetch_one=True,
+            )
+        except psycopg.errors.UniqueViolation as error:
+            raise PassageAlreadyProposed from error
         return _eval_case(row)
 
     @staticmethod
@@ -447,10 +454,8 @@ class EvalCaseRepository:
     def set_status(collection_id: int, case_id: int, status: EvalCaseStatus) -> Optional[EvalCase]:
         """Approve or reject a case, only if it belongs to the Collection."""
         row = _execute_query(
-            (
-                "WITH e AS (UPDATE eval_cases SET status = %s "
-                "WHERE collection_id = %s AND id = %s RETURNING *) "
-                f"SELECT {_EVAL_CASE_COLUMNS} FROM e JOIN documents d ON d.id = e.document_id"
+            _eval_case_after(
+                "UPDATE eval_cases SET status = %s WHERE collection_id = %s AND id = %s"
             ),
             (status, collection_id, case_id),
             fetch_one=True,
@@ -468,15 +473,14 @@ class EvalCaseRepository:
         """Change the given parts of a case, marking it edited, if it is in the Collection."""
         document_id, start_offset, end_offset = source or (None, None, None)
         row = _execute_query(
-            (
-                "WITH e AS (UPDATE eval_cases SET edited = TRUE, "
+            _eval_case_after(
+                "UPDATE eval_cases SET edited = TRUE, "
                 "question = COALESCE(%s, question), "
                 "expected_answer = COALESCE(%s, expected_answer), "
                 "document_id = COALESCE(%s, document_id), "
                 "start_offset = COALESCE(%s, start_offset), "
                 "end_offset = COALESCE(%s, end_offset) "
-                "WHERE collection_id = %s AND id = %s RETURNING *) "
-                f"SELECT {_EVAL_CASE_COLUMNS} FROM e JOIN documents d ON d.id = e.document_id"
+                "WHERE collection_id = %s AND id = %s"
             ),
             (
                 question,
